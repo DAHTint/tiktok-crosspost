@@ -487,6 +487,7 @@ def main():
         for i in ids:
             state["posts"][i] = {"status": "existing_before_setup"}
         state["baseline_done"] = True
+        state["baseline_time"] = int(time.time())
         save_state(state, "baseline: existing posts will not be reposted")
         log(f"Baseline saved. {len(ids)} existing posts ignored. New posts from now on get copied.")
         return
@@ -502,6 +503,10 @@ def main():
     for post_id in reversed([i for i in ids if i not in state["posts"]]):  # oldest first
         try:
             post = pull_post(post_id)
+            if time.time() - post["age"] < state.get("baseline_time", 0):
+                # posted before this was set up (e.g. it surfaced after a newer post was deleted)
+                state["posts"][post_id] = {"status": "existing_before_setup"}
+                continue
             if post["age"] < MIN_AGE or (not post["has_1080"] and post["age"] < HD_WAIT):
                 log(post_id, "is too new, will pick it up on a later run")
                 continue

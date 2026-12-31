@@ -15,10 +15,8 @@ on:
         description: "Optional: limit to ig,fb,yt (leave empty for all)"
         type: string
         default: ""
-  # The every-10-minutes timer is added here at go-live, once the repo is public
-  # and the dry run has been checked:
-  # schedule:
-  #   - cron: "*/10 * * * *"
+  schedule:
+    - cron: "*/10 * * * *"
 
 permissions:
   contents: write
