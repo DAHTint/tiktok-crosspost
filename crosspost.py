@@ -86,7 +86,9 @@ def save_state(state, message):
     if DRY_RUN or not os.environ.get("GITHUB_ACTIONS"):
         return
     run = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], check=True, capture_output=True, text=True)
-    run("add", "state.json", "covers")
+    run("add", "state.json")
+    if (ROOT / "covers").is_dir() and any((ROOT / "covers").iterdir()):
+        run("add", "covers")
     if not subprocess.run(["git", "-C", str(ROOT), "diff", "--cached", "--quiet"]).returncode:
         return
     run("-c", "user.name=crosspost-bot", "-c", "user.email=crosspost-bot@users.noreply.github.com",
