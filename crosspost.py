@@ -34,6 +34,7 @@ DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 if DRY_RUN:
     COVERS = WORK / "covers"  # a dry run leaves nothing behind in the repo
 CHECK = os.environ.get("CHECK_CONNECTIONS", "").lower() in ("1", "true", "yes")
+FORCE_POST_ID = os.environ.get("FORCE_POST_ID", "").strip()
 ONLY = [p for p in os.environ.get("ONLY_PLATFORMS", "").replace(" ", "").split(",") if p]
 
 MIN_AGE = 15 * 60          # never touch a post younger than this
@@ -380,7 +381,8 @@ NEEDS = {"ig": ["META_PAGE_TOKEN", "IG_USER_ID"], "fb": ["META_PAGE_TOKEN", "MET
 # -------------------------------------------------------------------- main
 def process(post_id, post, state):
     """Publish one post everywhere. Returns (ok_names, problems)."""
-    entry = state["posts"][post_id] = {"status": "in_progress", "started": int(time.time()), "done": {}}
+    already = (state["posts"].get(post_id) or {}).get("done", {})  # platforms finished on an earlier run
+    entry = state["posts"][post_id] = {"status": "in_progress", "started": int(time.time()), "done": dict(already)}
     download_media(post)
     save_state(state, f"claim {post_id}")  # pushed BEFORE publishing: no double posts, cover is public
     ok, problems = [], []
@@ -389,6 +391,9 @@ def process(post_id, post, state):
     else:
         problems_note = ""
     for key in (ONLY or ["ig", "fb", "yt"]):
+        if key in entry["done"]:  # never post the same video to a platform twice
+            ok.append(NAMES[key])
+            continue
         missing = [n for n in NEEDS[key] if not ENV[n]]
         if missing:
             problems.append(f"{NAMES[key]} is not connected yet")
@@ -492,6 +497,22 @@ def main():
         state["baseline_time"] = int(time.time())
         save_state(state, "baseline: existing posts will not be reposted")
         log(f"Baseline saved. {len(ids)} existing posts ignored. New posts from now on get copied.")
+        return
+
+    if FORCE_POST_ID:
+        # Run by hand for one specific post (used for testing, or to finish a post that failed).
+        log("Processing by request:", FORCE_POST_ID)
+        post = pull_post(FORCE_POST_ID)
+        ok, problems, note = process(FORCE_POST_ID, post, state)
+        label = post["caption"][:40].strip()
+        if problems:
+            up = f" Up on: {', '.join(ok)}." if ok else " Nothing was posted."
+            line = f'"{label}...": ' + "; ".join(problems) + "." + up
+            send_alert("loud", line)
+            state["loud"] = {"time": int(time.time()), "line": line[:300]}
+        else:
+            send_alert("quiet", "TikTok post is up on Instagram, Facebook and YouTube." + (f" Note: {note}." if note else ""))
+        save_state(state, f"manual run {FORCE_POST_ID}")
         return
 
     loud_lines = []

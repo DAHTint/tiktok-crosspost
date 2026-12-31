@@ -11,6 +11,10 @@ on:
         description: "Only check that each account is connected (posts nothing)"
         type: boolean
         default: false
+      post_id:
+        description: "Optional: process this one TikTok post ID now (for testing or finishing a failed post)"
+        type: string
+        default: ""
       only_platforms:
         description: "Optional: limit to ig,fb,yt (leave empty for all)"
         type: string
@@ -41,6 +45,7 @@ jobs:
           TIKTOK_USER: dahtint
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           CHECK_CONNECTIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.check_connections }}
+          FORCE_POST_ID: ${{ inputs.post_id }}
           ONLY_PLATFORMS: ${{ inputs.only_platforms }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
