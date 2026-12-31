@@ -1,0 +1,58 @@
+name: crosspost
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: pull the newest TikTok post and publish NOTHING"
+        type: boolean
+        default: true
+      check_connections:
+        description: "Only check that each account is connected (posts nothing)"
+        type: boolean
+        default: false
+      only_platforms:
+        description: "Optional: limit to ig,fb,yt (leave empty for all)"
+        type: string
+        default: ""
+  # The every-10-minutes timer is added here at go-live, once the repo is public
+  # and the dry run has been checked:
+  # schedule:
+  #   - cron: "*/10 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crosspost
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -U -r requirements.txt
+      - run: python crosspost.py
+        env:
+          TIKTOK_USER: dahtint
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          CHECK_CONNECTIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.check_connections }}
+          ONLY_PLATFORMS: ${{ inputs.only_platforms }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          ALERT_QUIET: ${{ secrets.ALERT_QUIET }}
+          ALERT_LOUD: ${{ secrets.ALERT_LOUD }}
+          ALERT_EMERGENCY: ${{ secrets.ALERT_EMERGENCY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          META_PAGE_TOKEN: ${{ secrets.META_PAGE_TOKEN }}
+          # Public account IDs (not secrets): the DAHTint Facebook Page and its Instagram account
+          META_PAGE_ID: "1407495465773084"
+          IG_USER_ID: "17841475645978220"

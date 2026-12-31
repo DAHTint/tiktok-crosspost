@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Copy new TikTok posts to Instagram Reels, a Facebook Page and YouTube Shorts.
+
+Runs on a timer in GitHub Actions. For every TikTok post it has not handled:
+wait until the post is old enough, pull video + cover + caption, check them,
+publish to the three platforms, then send ONE alert email.
+
+All keys come from environment variables (GitHub encrypted secrets).
+Nothing secret is ever printed.
+"""
+import imaplib
+import json
+import os
+import re
+import smtplib
+import subprocess
+import sys
+import time
+import traceback
+from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+import requests
+import yt_dlp
+
+ROOT = Path(__file__).resolve().parent
+STATE_FILE = ROOT / "state.json"
+WORK = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "crosspost"
+COVERS = ROOT / "covers"
+
+TIKTOK_USER = os.environ.get("TIKTOK_USER", "dahtint")
+DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+if DRY_RUN:
+    COVERS = WORK / "covers"  # a dry run leaves nothing behind in the repo
+CHECK = os.environ.get("CHECK_CONNECTIONS", "").lower() in ("1", "true", "yes")
+ONLY = [p for p in os.environ.get("ONLY_PLATFORMS", "").replace(" ", "").split(",") if p]
+
+MIN_AGE = 15 * 60          # never touch a post younger than this
+HD_WAIT = 25 * 60          # if no 1080p yet, keep waiting until the post is this old
+GRAPH = "https://graph.facebook.com/v25.0"
+SUBJECT = "DAHTint Social Media"
+NAMES = {"ig": "Instagram", "fb": "Facebook", "yt": "YouTube"}
+
+SECRET_NAMES = [
+    "GMAIL_USER", "GMAIL_APP_PASSWORD", "ALERT_QUIET", "ALERT_LOUD", "ALERT_EMERGENCY",
+    "YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN",
+    "META_PAGE_TOKEN", "META_PAGE_ID", "IG_USER_ID",
+]
+ENV = {k: os.environ.get(k, "").strip() for k in SECRET_NAMES}
+
+
+# ----------------------------------------------------------------- helpers
+def scrub(text):
+    """Remove any secret value from text before it is logged or emailed."""
+    text = str(text)
+    for k, v in ENV.items():
+        if v and len(v) >= 6:
+            text = text.replace(v, f"<{k}>")
+    return re.sub(r"(access_token|refresh_token|client_secret)=[^&\s\"']+", r"\1=<hidden>", text)
+
+
+def log(*parts):
+    print(scrub(" ".join(str(p) for p in parts)), flush=True)
+
+
+class StepError(Exception):
+    pass
+
+
+def check(resp, what):
+    if resp.status_code >= 400:
+        raise StepError(f"{what}: HTTP {resp.status_code} {scrub(resp.text)[:300]}")
+    return resp
+
+
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {"baseline_done": False, "posts": {}, "loud": None}
+
+
+def save_state(state, message):
+    """Write state.json and push it, so a crashed run can never post twice."""
+    STATE_FILE.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    if DRY_RUN or not os.environ.get("GITHUB_ACTIONS"):
+        return
+    run = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], check=True, capture_output=True, text=True)
+    run("add", "state.json", "covers")
+    if not subprocess.run(["git", "-C", str(ROOT), "diff", "--cached", "--quiet"]).returncode:
+        return
+    run("-c", "user.name=crosspost-bot", "-c", "user.email=crosspost-bot@users.noreply.github.com",
+        "commit", "-m", message)
+    for attempt in range(3):
+        if subprocess.run(["git", "-C", str(ROOT), "push"], capture_output=True).returncode == 0:
+            return
+        subprocess.run(["git", "-C", str(ROOT), "pull", "--rebase"], capture_output=True)
+        time.sleep(3)
+    raise StepError("could not save progress to the repo")
+
+
+# ------------------------------------------------------------------ alerts
+def send_alert(level, line):
+    """One plain line, from Gmail, to the quiet / loud / emergency address."""
+    line = scrub(" ".join(line.split()))[:400]
+    to = ENV[{"quiet": "ALERT_QUIET", "loud": "ALERT_LOUD", "emergency": "ALERT_EMERGENCY"}[level]]
+    if DRY_RUN or not (ENV["GMAIL_USER"] and ENV["GMAIL_APP_PASSWORD"] and to):
+        log(f"[alert not sent: {level}] {line}")
+        return
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = ENV["GMAIL_USER"], to, SUBJECT
+    msg.set_content(line)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+        s.login(ENV["GMAIL_USER"], ENV["GMAIL_APP_PASSWORD"])
+        s.send_message(msg)
+    log(f"[alert sent: {level}] {line}")
+
+
+def user_replied_since(ts):
+    """True if a 'Re: DAHTint Social Media' mail exists in Gmail newer than ts."""
+    try:
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=30)
+        m.login(ENV["GMAIL_USER"], ENV["GMAIL_APP_PASSWORD"])
+        m.select('"[Gmail]/All Mail"', readonly=True)
+        since = time.strftime("%d-%b-%Y", time.gmtime(ts - 86400))
+        _, data = m.search(None, f'(SINCE {since} SUBJECT "Re: {SUBJECT}")')
+        for num in data[0].split():
+            _, d = m.fetch(num, "(BODY.PEEK[HEADER.FIELDS (DATE)])")
+            when = parsedate_to_datetime(d[0][1].decode().split(":", 1)[1].strip()).timestamp()
+            if when > ts:
+                return True
+        m.logout()
+    except Exception as e:  # if we cannot check, assume no reply
+        log("reply check failed:", type(e).__name__)
+    return False
+
+
+def follow_up_loud(state):
+    """One hour after a loud alert: if still unanswered, ONE emergency mail, then stop."""
+    loud = state.get("loud")
+    if not loud or time.time() - loud["time"] < 3600:
+        return
+    if not user_replied_since(loud["time"]):
+        send_alert("emergency", "No answer to the earlier alert: " + loud["line"])
+    state["loud"] = None
+    save_state(state, "alert follow-up done")
+
+
+# ------------------------------------------------------------------ tiktok
+def ydl(opts):
+    base = {"quiet": True, "no_warnings": True, "noprogress": True}
+    base.update(opts)
+    return yt_dlp.YoutubeDL(base)
+
+
+def list_post_ids(limit=12):
+    with ydl({"extract_flat": True, "playlistend": limit}) as y:
+        info = y.extract_info(f"https://www.tiktok.com/@{TIKTOK_USER}", download=False)
+    ids = [e["id"] for e in info.get("entries") or [] if e and e.get("id")]
+    if not ids:
+        raise StepError("TikTok returned no posts for the account")
+    return ids
+
+
+def probe(path):
+    import av
+    with av.open(str(path)) as c:
+        v = c.streams.video[0] if c.streams.video else None
+        return {
+            "width": v.codec_context.width if v else 0,
+            "height": v.codec_context.height if v else 0,
+            "codec": v.codec_context.name if v else None,
+            "audio": bool(c.streams.audio),
+            "seconds": round(float(c.duration or 0) / 1_000_000, 1),
+            "bytes": path.stat().st_size,
+        }
+
+
+def pull_post(post_id):
+    """Return dict(video, cover, caption, probe, has_1080, age) or raise StepError."""
+    url = f"https://www.tiktok.com/@{TIKTOK_USER}/video/{post_id}"
+    with ydl({}) as y:
+        info = y.extract_info(url, download=False)
+    age = time.time() - (info.get("timestamp") or 0)
+
+    caption = (info.get("description") or "").rstrip()
+    if not caption.strip():
+        raise StepError("caption came back empty")
+
+    formats = [f for f in info.get("formats") or []
+               if f.get("vcodec") not in (None, "none") and f.get("format_id") != "download"
+               and "watermark" not in (f.get("format_note") or "").lower()]
+    if not formats:
+        raise StepError("no clean video version available")
+    formats.sort(key=lambda f: (f.get("height") or 0, f.get("acodec") not in (None, "none"),
+                                f.get("tbr") or 0), reverse=True)
+    has_1080 = (formats[0].get("height") or 0) >= 1920
+    out = {"id": post_id, "url": url, "caption": caption, "age": age, "has_1080": has_1080,
+           "info": info, "formats": formats}
+    return out
+
+
+def download_media(post):
+    """Download best video that really has sound, plus the cover. Verify both."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    COVERS.mkdir(parents=True, exist_ok=True)
+    post_id, tried, video, meta = post["id"], set(), None, None
+    for f in post["formats"]:
+        key = (f.get("height"), f.get("vcodec"))
+        if key in tried:
+            continue
+        tried.add(key)
+        target = WORK / f"{post_id}_{f['format_id']}.mp4"
+        try:
+            with ydl({"format": f["format_id"], "outtmpl": str(target), "overwrites": True}) as y:
+                y.download([post["url"]])
+            m = probe(target)
+        except Exception as e:
+            log("  version", f["format_id"], "failed:", type(e).__name__)
+            continue
+        log("  version", f["format_id"], m)
+        if m["audio"] and m["width"] and m["seconds"] >= 3:
+            video, meta = target, m
+            break
+    if not video:
+        raise StepError("no version of the video had both picture and sound")
+
+    thumbs = {t.get("id"): t.get("url") for t in post["info"].get("thumbnails") or []}
+    cover_url = thumbs.get("cover") or post["info"].get("thumbnail")
+    if not cover_url:
+        raise StepError("no cover image found")
+    r = check(requests.get(cover_url, headers={"Referer": "https://www.tiktok.com/"}, timeout=60), "cover download")
+    from PIL import Image
+    import io
+    img = Image.open(io.BytesIO(r.content))
+    img.load()
+    w, h = img.size
+    if w < 540 or h < 960 or abs(w / h - 9 / 16) > 0.02:
+        raise StepError(f"cover image looks wrong ({w}x{h})")
+    cover = COVERS / f"{post_id}.jpg"
+    img.convert("RGB").save(cover, "JPEG", quality=95)
+    post.update(video=video, probe=meta, cover=cover, cover_size=f"{w}x{h}")
+    return post
+
+
+# ----------------------------------------------------------------- youtube
+def yt_title(caption):
+    text = re.sub(r"[<>]", "", caption.split("\n")[0]).strip()
+    text = re.sub(r"(\s*#\S+)+\s*$", "", text).strip() or re.sub(r"[<>]", "", caption).strip()
+    if len(text) > 100:
+        ends = [m.end() for m in re.finditer(r"[.!?](?=\s)", text[:100])]
+        text = text[:ends[-1]] if ends else text[:100].rsplit(" ", 1)[0].rstrip(" ,.;:-")
+    return text or "DAHTint"
+
+
+def publish_youtube(post):
+    tok = check(requests.post("https://oauth2.googleapis.com/token", data={
+        "client_id": ENV["YT_CLIENT_ID"], "client_secret": ENV["YT_CLIENT_SECRET"],
+        "refresh_token": ENV["YT_REFRESH_TOKEN"], "grant_type": "refresh_token"}, timeout=30),
+        "YouTube sign-in").json()["access_token"]
+    auth = {"Authorization": f"Bearer {tok}"}
+    body = {"snippet": {"title": yt_title(post["caption"]), "description": post["caption"], "categoryId": "22"},
+            "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}
+    size = post["video"].stat().st_size
+    start = check(requests.post(
+        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        headers={**auth, "X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(size)},
+        json=body, timeout=60), "YouTube upload start")
+    with open(post["video"], "rb") as fh:
+        vid = check(requests.put(start.headers["Location"], headers={**auth, "Content-Type": "video/mp4"},
+                                 data=fh, timeout=900), "YouTube upload").json()["id"]
+    # Shorts thumbnails only stick once processing has finished.
+    note = ""
+    for _ in range(40):
+        time.sleep(15)
+        items = requests.get("https://www.googleapis.com/youtube/v3/videos",
+                             params={"part": "processingDetails", "id": vid}, headers=auth, timeout=30).json().get("items") or []
+        status = (items[0].get("processingDetails") or {}).get("processingStatus") if items else None
+        if status == "succeeded":
+            break
+        if status in ("failed", "terminated"):
+            raise StepError("YouTube could not process the video")
+    r = requests.post("https://www.googleapis.com/upload/youtube/v3/thumbnails/set",
+                      params={"videoId": vid, "uploadType": "media"},
+                      headers={**auth, "Content-Type": "image/jpeg"}, data=post["cover"].read_bytes(), timeout=120)
+    if r.status_code >= 400:
+        note = "cover not applied"
+        log("  YouTube thumbnail:", r.status_code, r.text[:200])
+    return {"id": vid, "link": f"https://youtube.com/shorts/{vid}", "note": note}
+
+
+# -------------------------------------------------------------------- meta
+def meta_headers():
+    return {"Authorization": f"OAuth {ENV['META_PAGE_TOKEN']}"}
+
+
+def public_cover_url(post):
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    ref = os.environ.get("GITHUB_REF_NAME", "main")
+    return f"https://raw.githubusercontent.com/{repo}/{ref}/covers/{post['id']}.jpg"
+
+
+def publish_instagram(post):
+    ig, size = ENV["IG_USER_ID"], post["video"].stat().st_size
+    cover_url = public_cover_url(post)
+    for _ in range(12):  # the cover was just pushed; wait until it is reachable
+        if requests.get(cover_url, timeout=30).status_code == 200:
+            break
+        time.sleep(10)
+    else:
+        raise StepError("cover image is not publicly reachable yet (is the repo public?)")
+    c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(), data={
+        "media_type": "REELS", "upload_type": "resumable", "caption": post["caption"],
+        "cover_url": cover_url, "share_to_feed": "true"}, timeout=60), "Instagram start").json()
+    with open(post["video"], "rb") as fh:
+        check(requests.post(f"https://rupload.facebook.com/ig-api-upload/v25.0/{c['id']}",
+                            headers={**meta_headers(), "offset": "0", "file_size": str(size)},
+                            data=fh, timeout=900), "Instagram upload")
+    for _ in range(60):
+        time.sleep(10)
+        s = requests.get(f"{GRAPH}/{c['id']}", params={"fields": "status_code,status"},
+                         headers=meta_headers(), timeout=30).json()
+        if s.get("status_code") == "FINISHED":
+            break
+        if s.get("status_code") in ("ERROR", "EXPIRED"):
+            raise StepError(f"Instagram rejected the video: {s.get('status')}")
+    else:
+        raise StepError("Instagram took too long to process the video")
+    m = check(requests.post(f"{GRAPH}/{ig}/media_publish", headers=meta_headers(),
+                            data={"creation_id": c["id"]}, timeout=120), "Instagram publish").json()
+    link = requests.get(f"{GRAPH}/{m['id']}", params={"fields": "permalink"},
+                        headers=meta_headers(), timeout=30).json().get("permalink", "")
+    return {"id": m["id"], "link": link, "note": ""}
+
+
+def publish_facebook(post):
+    page, size = ENV["META_PAGE_ID"], post["video"].stat().st_size
+    s = check(requests.post(f"{GRAPH}/{page}/video_reels", headers=meta_headers(),
+                            json={"upload_phase": "start"}, timeout=60), "Facebook start").json()
+    vid = s["video_id"]
+    with open(post["video"], "rb") as fh:
+        check(requests.post(f"https://rupload.facebook.com/video-upload/v25.0/{vid}",
+                            headers={**meta_headers(), "offset": "0", "file_size": str(size),
+                                     "Content-Type": "application/octet-stream"},
+                            data=fh, timeout=900), "Facebook upload")
+
+    def set_cover():
+        with open(post["cover"], "rb") as fh:
+            return requests.post(f"{GRAPH}/{vid}/thumbnails", headers=meta_headers(),
+                                 data={"is_preferred": "true"},
+                                 files={"source": ("cover.jpg", fh, "image/jpeg")}, timeout=120)
+
+    cover_ok = set_cover().status_code < 400
+    check(requests.post(f"{GRAPH}/{page}/video_reels", headers=meta_headers(), data={
+        "upload_phase": "finish", "video_id": vid, "video_state": "PUBLISHED",
+        "description": post["caption"]}, timeout=120), "Facebook publish")
+    for _ in range(60):
+        time.sleep(10)
+        st = requests.get(f"{GRAPH}/{vid}", params={"fields": "status"}, headers=meta_headers(), timeout=30).json().get("status", {})
+        phase = (st.get("publishing_phase") or {}).get("status")
+        if phase == "complete" or st.get("video_status") == "ready":
+            break
+        for p in ("uploading_phase", "processing_phase", "publishing_phase"):
+            if (st.get(p) or {}).get("status") == "error":
+                raise StepError(f"Facebook rejected the video: {(st.get(p) or {}).get('error')}")
+    else:
+        raise StepError("Facebook took too long to publish the video")
+    if not cover_ok:
+        cover_ok = set_cover().status_code < 400
+    return {"id": vid, "link": f"https://www.facebook.com/reel/{vid}", "note": "" if cover_ok else "cover not applied"}
+
+
+PUBLISHERS = {"ig": publish_instagram, "fb": publish_facebook, "yt": publish_youtube}
+NEEDS = {"ig": ["META_PAGE_TOKEN", "IG_USER_ID"], "fb": ["META_PAGE_TOKEN", "META_PAGE_ID"],
+         "yt": ["YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"]}
+
+
+# -------------------------------------------------------------------- main
+def process(post_id, post, state):
+    """Publish one post everywhere. Returns (ok_names, problems)."""
+    entry = state["posts"][post_id] = {"status": "in_progress", "started": int(time.time()), "done": {}}
+    download_media(post)
+    save_state(state, f"claim {post_id}")  # pushed BEFORE publishing: no double posts, cover is public
+    ok, problems = [], []
+    if not post["has_1080"]:
+        problems_note = "720p only (TikTok has no 1080p copy)"
+    else:
+        problems_note = ""
+    for key in (ONLY or ["ig", "fb", "yt"]):
+        missing = [n for n in NEEDS[key] if not ENV[n]]
+        if missing:
+            problems.append(f"{NAMES[key]} is not connected yet")
+            continue
+        try:
+            res = PUBLISHERS[key](post)
+            entry["done"][key] = {"id": res["id"], "link": res["link"]}
+            ok.append(NAMES[key])
+            if res["note"]:
+                problems.append(f"{NAMES[key]} is up but its {res['note']}")
+            log(f"  {NAMES[key]} ok:", res["link"])
+        except Exception as e:
+            log(f"  {NAMES[key]} FAILED:", e if isinstance(e, StepError) else traceback.format_exc()[-600:])
+            reason = str(e) if isinstance(e, StepError) else type(e).__name__
+            problems.append(f"{NAMES[key]} failed ({scrub(reason)[:120]})")
+        save_state(state, f"{post_id} {key}")
+    entry["status"] = "done" if not problems else "needs_attention"
+    save_state(state, f"finish {post_id}")
+    return ok, problems, problems_note
+
+
+def check_connections():
+    """Sign in to each service and print whose account it is. Posts and sends nothing."""
+    def attempt(name, fn):
+        try:
+            log(f"{name}: OK -", fn())
+        except Exception as e:
+            log(f"{name}: FAILED -", e if isinstance(e, StepError) else type(e).__name__)
+
+    def gmail():
+        if not (ENV["GMAIL_USER"] and ENV["GMAIL_APP_PASSWORD"]):
+            raise StepError("not set up yet")
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+            s.login(ENV["GMAIL_USER"], ENV["GMAIL_APP_PASSWORD"])
+        missing = [k for k in ("ALERT_QUIET", "ALERT_LOUD", "ALERT_EMERGENCY") if not ENV[k]]
+        return "signed in, all three alert addresses saved" if not missing else "signed in, but missing " + ", ".join(missing)
+
+    def youtube():
+        if not all(ENV[n] for n in NEEDS["yt"]):
+            raise StepError("not set up yet")
+        tok = check(requests.post("https://oauth2.googleapis.com/token", data={
+            "client_id": ENV["YT_CLIENT_ID"], "client_secret": ENV["YT_CLIENT_SECRET"],
+            "refresh_token": ENV["YT_REFRESH_TOKEN"], "grant_type": "refresh_token"}, timeout=30), "sign-in").json()
+        ch = check(requests.get("https://www.googleapis.com/youtube/v3/channels", params={"part": "snippet", "mine": "true"},
+                                headers={"Authorization": f"Bearer {tok['access_token']}"}, timeout=30), "channel lookup").json()
+        items = ch.get("items") or []
+        if not items:
+            raise StepError("signed in, but this Google account has no YouTube channel")
+        return "channel: " + items[0]["snippet"]["title"] + " | scopes: " + tok.get("scope", "")
+
+    def facebook():
+        if not all(ENV[n] for n in NEEDS["fb"]):
+            raise StepError("not set up yet")
+        r = check(requests.get(f"{GRAPH}/{ENV['META_PAGE_ID']}", params={"fields": "name"}, headers=meta_headers(), timeout=30), "page lookup")
+        d = requests.get(f"{GRAPH}/debug_token", params={"input_token": ENV["META_PAGE_TOKEN"]}, headers=meta_headers(), timeout=30).json().get("data", {})
+        exp = d.get("expires_at")
+        life = "never expires" if exp == 0 else ("EXPIRES " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp)) if exp else "expiry unknown")
+        return f"page: {r.json().get('name', '?')} | token type: {d.get('type', '?')} | {life} | permissions: {', '.join(d.get('scopes', []))}"
+
+    def instagram():
+        if not all(ENV[n] for n in NEEDS["ig"]):
+            raise StepError("not set up yet")
+        r = check(requests.get(f"{GRAPH}/{ENV['IG_USER_ID']}", params={"fields": "username"}, headers=meta_headers(), timeout=30), "account lookup")
+        return "account: @" + r.json().get("username", "?")
+
+    log("===== CONNECTION CHECK: nothing is posted or sent =====")
+    for name, fn in (("Gmail alerts", gmail), ("YouTube", youtube), ("Facebook", facebook), ("Instagram", instagram)):
+        attempt(name, fn)
+
+
+def dry_run():
+    ids = list_post_ids()
+    post = download_media(pull_post(ids[0]))
+    p = post["probe"]
+    log("\n===== DRY RUN: nothing was published =====")
+    log("Newest post:   ", post["url"])
+    log("Posts found:   ", len(ids))
+    log("Video:         ", f"{p['width']}x{p['height']}, {p['seconds']}s, {p['codec']}, {round(p['bytes'] / 1e6, 2)} MB")
+    log("Has sound:     ", "yes" if p["audio"] else "NO")
+    log("Cover:         ", post["cover_size"])
+    log("YouTube title: ", yt_title(post["caption"]))
+    log("Caption (exact, between the lines):\n-----\n" + post["caption"] + "\n-----")
+    log("Connected:     ", ", ".join(f"{NAMES[k]}={'yes' if all(ENV[n] for n in NEEDS[k]) else 'no'}" for k in NEEDS),
+        "| alerts=" + ("yes" if ENV["GMAIL_APP_PASSWORD"] and ENV["ALERT_QUIET"] else "no"))
+
+
+def main():
+    if CHECK:
+        return check_connections()
+    if DRY_RUN:
+        return dry_run()
+    state = load_state()
+    follow_up_loud(state)
+    ids = list_post_ids()
+
+    if not state["baseline_done"]:
+        # First real run: everything already on TikTok is marked as old, never reposted.
+        for i in ids:
+            state["posts"][i] = {"status": "existing_before_setup"}
+        state["baseline_done"] = True
+        save_state(state, "baseline: existing posts will not be reposted")
+        log(f"Baseline saved. {len(ids)} existing posts ignored. New posts from now on get copied.")
+        return
+
+    loud_lines = []
+    for i, e in state["posts"].items():
+        if e.get("status") == "in_progress":  # a previous run died mid-post: never auto-retry
+            e["status"] = "needs_attention"
+            where = ", ".join(NAMES[k] for k in e.get("done", {})) or "nowhere yet"
+            loud_lines.append(f"A run stopped halfway on TikTok post {i} (up on: {where}); not retried, to avoid doubles")
+
+    good, notes = 0, []
+    for post_id in reversed([i for i in ids if i not in state["posts"]]):  # oldest first
+        try:
+            post = pull_post(post_id)
+            if post["age"] < MIN_AGE or (not post["has_1080"] and post["age"] < HD_WAIT):
+                log(post_id, "is too new, will pick it up on a later run")
+                continue
+            log("Processing", post_id)
+            ok, problems, note = process(post_id, post, state)
+        except Exception as e:
+            log("FAILED", post_id, e if isinstance(e, StepError) else traceback.format_exc()[-800:])
+            state["posts"].setdefault(post_id, {})["status"] = "needs_attention"
+            reason = str(e) if isinstance(e, StepError) else type(e).__name__
+            loud_lines.append(f"TikTok post {post_id} was not copied: {scrub(reason)[:150]}")
+            continue
+        label = post["caption"][:40].strip()
+        if problems:
+            up = f" Up on: {', '.join(ok)}." if ok else " Nothing was posted."
+            loud_lines.append(f'"{label}...": ' + "; ".join(problems) + "." + up)
+        else:
+            good += 1
+            if note:
+                notes.append(note)
+
+    if loud_lines:
+        line = " | ".join(loud_lines)
+        if good:
+            line += f" | {good} other post(s) went up everywhere."
+        send_alert("loud", line)
+        state["loud"] = {"time": int(time.time()), "line": line[:300]}
+    elif good:
+        what = "TikTok post is" if good == 1 else f"{good} TikTok posts are"
+        send_alert("quiet", f"{what} up on Instagram, Facebook and YouTube." + (f" Note: {notes[0]}." if notes else ""))
+    save_state(state, "run complete")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        log("RUN FAILED:", exc if isinstance(exc, StepError) else traceback.format_exc()[-1500:])
+        if not DRY_RUN:
+            try:
+                st = load_state()
+                # one loud alert per outage, not one every 10 minutes
+                if not st.get("loud"):
+                    reason = str(exc) if isinstance(exc, StepError) else type(exc).__name__
+                    line = f"The cross-post check itself is failing: {scrub(reason)[:200]}"
+                    send_alert("loud", line)
+                    st["loud"] = {"time": int(time.time()), "line": line}
+                    save_state(st, "run failed")
+            except Exception:
+                log("could not send failure alert")
+        sys.exit(1)
