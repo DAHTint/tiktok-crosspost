@@ -37,7 +37,9 @@
    "status": "existing_before_setup"
   },
   "7725247378504043807": {
-   "status": "existing_before_setup"
+   "done": {},
+   "started": 1798757172,
+   "status": "in_progress"
   }
  }
 }
