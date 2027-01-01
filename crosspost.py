@@ -565,6 +565,11 @@ def main():
     if DRY_RUN:
         return dry_run()
     state = load_state()
+    if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and not state.get("timer_confirmed"):
+        # First run started by GitHub's own timer: tell the owner once that hands-free mode is live.
+        send_alert("quiet", "The automatic timer is running. New TikTok posts will now be copied without anyone starting it.")
+        state["timer_confirmed"] = int(time.time())
+        save_state(state, "timer confirmed")
     follow_up_loud(state)
     ids = list_post_ids()
 
