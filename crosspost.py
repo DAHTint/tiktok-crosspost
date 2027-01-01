@@ -311,8 +311,28 @@ def public_cover_url(post):
     return f"https://raw.githubusercontent.com/{repo}/{ref}/covers/{post['id']}.jpg"
 
 
+def instagram_ready(post):
+    """Instagram rejects TikTok's HEVC files, so give it an H.264 copy at the same size."""
+    if post["probe"]["codec"] == "h264":
+        return post["video"]
+    import imageio_ffmpeg
+    out = post["video"].with_name(post["video"].stem + "_h264.mp4")
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(post["video"]),
+           "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise StepError("could not convert the video for Instagram: " + r.stderr.strip()[-150:])
+    m = probe(out)
+    if not (m["audio"] and m["width"] == post["probe"]["width"] and m["height"] == post["probe"]["height"]):
+        raise StepError("converted Instagram video failed its check")
+    log("  converted for Instagram:", m)
+    return out
+
+
 def publish_instagram(post):
-    ig, size = ENV["IG_USER_ID"], post["video"].stat().st_size
+    video = instagram_ready(post)
+    ig, size = ENV["IG_USER_ID"], video.stat().st_size
     cover_url = public_cover_url(post)
     for _ in range(12):  # the cover was just pushed; wait until it is reachable
         if requests.get(cover_url, timeout=30).status_code == 200:
@@ -323,7 +343,7 @@ def publish_instagram(post):
     c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(), data={
         "media_type": "REELS", "upload_type": "resumable", "caption": post["caption"],
         "cover_url": cover_url, "share_to_feed": "true"}, timeout=60), "Instagram start").json()
-    with open(post["video"], "rb") as fh:
+    with open(video, "rb") as fh:
         check(requests.post(f"https://rupload.facebook.com/ig-api-upload/v25.0/{c['id']}",
                             headers={**meta_headers(), "offset": "0", "file_size": str(size)},
                             data=fh, timeout=900), "Instagram upload")

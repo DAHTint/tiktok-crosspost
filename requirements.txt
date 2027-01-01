@@ -2,3 +2,4 @@ yt-dlp[default,curl-cffi]
 requests
 av
 pillow
+imageio-ffmpeg
