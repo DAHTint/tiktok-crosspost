@@ -35,6 +35,7 @@ if DRY_RUN:
     COVERS = WORK / "covers"  # a dry run leaves nothing behind in the repo
 CHECK = os.environ.get("CHECK_CONNECTIONS", "").lower() in ("1", "true", "yes")
 FORCE_POST_ID = os.environ.get("FORCE_POST_ID", "").strip()
+NO_ALERTS = os.environ.get("NO_ALERTS", "").lower() in ("1", "true", "yes")
 ONLY = [p for p in os.environ.get("ONLY_PLATFORMS", "").replace(" ", "").split(",") if p]
 
 MIN_AGE = 15 * 60          # never touch a post younger than this
@@ -115,7 +116,7 @@ def send_alert(level, line):
     """One plain line, from Gmail, to the quiet / loud / emergency address."""
     line = scrub(" ".join(line.split()))[:400]
     to = ENV[{"quiet": "ALERT_QUIET", "loud": "ALERT_LOUD", "emergency": "ALERT_EMERGENCY"}[level]]
-    if DRY_RUN or not (ENV["GMAIL_USER"] and ENV["GMAIL_APP_PASSWORD"] and to):
+    if DRY_RUN or NO_ALERTS or not (ENV["GMAIL_USER"] and ENV["GMAIL_APP_PASSWORD"] and to):
         log(f"[alert not sent: {level}] {line}")
         return
     msg = EmailMessage()
@@ -318,8 +319,8 @@ def instagram_ready(post):
     import imageio_ffmpeg
     out = post["video"].with_name(post["video"].stem + "_h264.mp4")
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(post["video"]),
-           "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
+           "-c:v", "libx264", "-preset", "slow", "-crf", "19", "-pix_fmt", "yuv420p",
+           "-g", "60", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise StepError("could not convert the video for Instagram: " + r.stderr.strip()[-150:])
@@ -328,6 +329,46 @@ def instagram_ready(post):
         raise StepError("converted Instagram video failed its check")
     log("  converted for Instagram:", m)
     return out
+
+
+def _ig_wait(container_id, tries):
+    """Poll an Instagram container. Returns True when FINISHED, False on error/timeout."""
+    for _ in range(tries):
+        time.sleep(10)
+        st = requests.get(f"{GRAPH}/{container_id}", params={"fields": "status_code,status"},
+                          headers=meta_headers(), timeout=30).json()
+        if st.get("status_code") == "FINISHED":
+            return True
+        if st.get("status_code") in ("ERROR", "EXPIRED"):
+            log("  Instagram container:", st.get("status_code"), st.get("status"))
+            return False
+    return False
+
+
+def _release_asset(path, name):
+    """Put a file on this repo's public 'media' release and return (download_url, asset_id)."""
+    repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]
+    h = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
+    api = f"https://api.github.com/repos/{repo}/releases"
+    r = requests.get(f"{api}/tags/media", headers=h, timeout=30)
+    if r.status_code == 404:
+        r = check(requests.post(api, headers=h, json={"tag_name": "media", "name": "media",
+                  "body": "Temporary files for Instagram uploads. Safe to ignore."}, timeout=30), "release create")
+    rel = check(r, "release lookup").json()
+    for a in rel.get("assets", []):
+        if a["name"] == name:
+            requests.delete(f"{api}/assets/{a['id']}", headers=h, timeout=30)
+    with open(path, "rb") as fh:
+        a = check(requests.post(f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets",
+                                params={"name": name}, headers={**h, "Content-Type": "video/mp4"},
+                                data=fh, timeout=900), "release upload").json()
+    return a["browser_download_url"], a["id"]
+
+
+def _release_asset_delete(asset_id):
+    repo, tok = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"]
+    requests.delete(f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}",
+                    headers={"Authorization": f"Bearer {tok}"}, timeout=30)
 
 
 def publish_instagram(post):
@@ -340,25 +381,35 @@ def publish_instagram(post):
         time.sleep(10)
     else:
         raise StepError("cover image is not publicly reachable yet (is the repo public?)")
-    c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(), data={
-        "media_type": "REELS", "upload_type": "resumable", "caption": post["caption"],
-        "cover_url": cover_url, "share_to_feed": "true"}, timeout=60), "Instagram start").json()
+    base = {"media_type": "REELS", "caption": post["caption"], "cover_url": cover_url, "share_to_feed": "true"}
+
+    # Way 1: send the file straight to Meta.
+    c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(),
+                            data={**base, "upload_type": "resumable"}, timeout=60), "Instagram start").json()
     with open(video, "rb") as fh:
-        check(requests.post(f"https://rupload.facebook.com/ig-api-upload/v25.0/{c['id']}",
-                            headers={**meta_headers(), "offset": "0", "file_size": str(size)},
-                            data=fh, timeout=900), "Instagram upload")
-    for _ in range(60):
-        time.sleep(10)
-        s = requests.get(f"{GRAPH}/{c['id']}", params={"fields": "status_code,status"},
-                         headers=meta_headers(), timeout=30).json()
-        if s.get("status_code") == "FINISHED":
-            break
-        if s.get("status_code") in ("ERROR", "EXPIRED"):
-            raise StepError(f"Instagram rejected the video: {s.get('status')}")
-    else:
-        raise StepError("Instagram took too long to process the video")
-    m = check(requests.post(f"{GRAPH}/{ig}/media_publish", headers=meta_headers(),
-                            data={"creation_id": c["id"]}, timeout=120), "Instagram publish").json()
+        up = requests.post(f"https://rupload.facebook.com/ig-api-upload/v25.0/{c['id']}",
+                           headers={**meta_headers(), "offset": "0", "file_size": str(size)}, data=fh, timeout=900)
+    if up.status_code >= 400:
+        # Meta often answers 400 on longer reels even though it received the file; check before giving up.
+        log("  Instagram direct upload answered", up.status_code, "- checking whether it was received anyway")
+    ready = _ig_wait(c["id"], 60 if up.status_code < 400 else 18)
+
+    # Way 2: let Meta fetch the file from a public link (a temporary file on this repo's release page).
+    asset_id = None
+    if not ready:
+        log("  Instagram: switching to the public-link method")
+        url, asset_id = _release_asset(video, f"{post['id']}.mp4")
+        c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(),
+                                data={**base, "video_url": url}, timeout=60), "Instagram start (link)").json()
+        ready = _ig_wait(c["id"], 60)
+    try:
+        if not ready:
+            raise StepError("Instagram could not process the video by either method")
+        m = check(requests.post(f"{GRAPH}/{ig}/media_publish", headers=meta_headers(),
+                                data={"creation_id": c["id"]}, timeout=120), "Instagram publish").json()
+    finally:
+        if asset_id:
+            _release_asset_delete(asset_id)
     link = requests.get(f"{GRAPH}/{m['id']}", params={"fields": "permalink"},
                         headers=meta_headers(), timeout=30).json().get("permalink", "")
     return {"id": m["id"], "link": link, "note": ""}
@@ -539,6 +590,7 @@ def main():
             send_alert("loud", line)
             state["loud"] = {"time": int(time.time()), "line": line[:300]}
         else:
+            state["loud"] = None  # the problem that alert was about is resolved
             send_alert("quiet", "TikTok post is up on Instagram, Facebook and YouTube." + (f" Note: {note}." if note else ""))
         save_state(state, f"manual run {FORCE_POST_ID}")
         return

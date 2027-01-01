@@ -15,6 +15,10 @@ on:
         description: "Optional: process this one TikTok post ID now (for testing or finishing a failed post)"
         type: string
         default: ""
+      no_alerts:
+        description: "Send no alert email for this run (for fixes done by hand)"
+        type: boolean
+        default: false
       only_platforms:
         description: "Optional: limit to ig,fb,yt (leave empty for all)"
         type: string
@@ -47,6 +51,8 @@ jobs:
           TIKTOK_USER: dahtint
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           CHECK_CONNECTIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.check_connections }}
+          NO_ALERTS: ${{ github.event_name == 'workflow_dispatch' && inputs.no_alerts }}
+          GITHUB_TOKEN: ${{ github.token }}
           FORCE_POST_ID: ${{ inputs.post_id }}
           ONLY_PLATFORMS: ${{ inputs.only_platforms }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
