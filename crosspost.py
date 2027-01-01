@@ -189,31 +189,112 @@ def probe(path):
 
 
 def pull_post(post_id):
-    """Return dict(video, cover, caption, probe, has_1080, age) or raise StepError."""
+    """Return a dict describing the post (video or slideshow) or raise StepError."""
     url = f"https://www.tiktok.com/@{TIKTOK_USER}/video/{post_id}"
-    with ydl({}) as y:
-        info = y.extract_info(url, download=False)
-    age = time.time() - (info.get("timestamp") or 0)
-
-    caption = (info.get("description") or "").rstrip()
-    if not caption.strip():
-        raise StepError("caption came back empty")
+    info, video_error = {}, None
+    try:
+        with ydl({}) as y:
+            info = y.extract_info(url, download=False)
+    except Exception as e:  # slideshows have no video, so the video lookup fails on them
+        video_error = e
 
     formats = [f for f in info.get("formats") or []
                if f.get("vcodec") not in (None, "none") and f.get("format_id") != "download"
                and "watermark" not in (f.get("format_note") or "").lower()]
     if not formats:
-        raise StepError("no clean video version available")
+        images, desc, posted = slideshow_data(url, post_id)
+        if not images:
+            if video_error:
+                raise StepError("TikTok would not give the post: " + str(video_error)[-150:])
+            raise StepError("no clean video version available")
+        caption = (info.get("description") or desc).rstrip()
+        if not caption.strip():
+            raise StepError("caption came back empty")
+        age = time.time() - (info.get("timestamp") or posted)
+        return {"id": post_id, "url": url, "caption": caption, "age": age, "has_1080": True,
+                "info": info, "kind": "photos", "image_urls": images}
+
+    age = time.time() - (info.get("timestamp") or 0)
+    caption = (info.get("description") or "").rstrip()
+    if not caption.strip():
+        raise StepError("caption came back empty")
     formats.sort(key=lambda f: (f.get("height") or 0, f.get("acodec") not in (None, "none"),
                                 f.get("tbr") or 0), reverse=True)
     has_1080 = (formats[0].get("height") or 0) >= 1920
     out = {"id": post_id, "url": url, "caption": caption, "age": age, "has_1080": has_1080,
-           "info": info, "formats": formats}
+           "info": info, "formats": formats, "kind": "video"}
     return out
+
+
+def slideshow_data(url, post_id):
+    """For a TikTok slideshow (photo post), return (image links in order, caption, posted time).
+    Returns ([], "", 0) if the post is not a slideshow."""
+    try:
+        with ydl({}) as y:
+            data, _ = y.get_info_extractor("TikTok")._extract_web_data_and_status(url, post_id)
+    except Exception as e:
+        log("  slideshow lookup failed:", type(e).__name__)
+        return [], "", 0
+    data = data or {}
+    out = []
+    for im in (data.get("imagePost") or {}).get("images") or []:
+        links = (im.get("imageURL") or {}).get("urlList") or []
+        if links:
+            out.append(links[0])
+    try:
+        posted = int(data.get("createTime") or 0)
+    except (TypeError, ValueError):
+        posted = 0
+    return out, (data.get("desc") or ""), posted
+
+
+MAX_SLIDES = 10  # Instagram's API limit for one carousel
+
+
+def download_slides(post):
+    """Download a slideshow's images. Keeps the originals for Facebook and makes
+    Instagram-safe copies (Instagram's API rejects images taller than 4:5)."""
+    from PIL import Image, ImageFilter
+    import io
+    WORK.mkdir(parents=True, exist_ok=True)
+    COVERS.mkdir(parents=True, exist_ok=True)
+    urls = post["image_urls"]
+    post["dropped"] = max(0, len(urls) - MAX_SLIDES)
+    originals, ig_names = [], []
+    for n, link in enumerate(urls[:MAX_SLIDES], 1):
+        r = check(requests.get(link, headers={"Referer": "https://www.tiktok.com/"}, timeout=60), f"slide {n} download")
+        img = Image.open(io.BytesIO(r.content))
+        img.load()
+        img = img.convert("RGB")
+        w, h = img.size
+        if w < 320 or h < 320:
+            raise StepError(f"slide {n} looks wrong ({w}x{h})")
+        orig = WORK / f"{post['id']}_{n}.jpg"
+        img.save(orig, "JPEG", quality=95)
+        originals.append(orig)
+        ratio = w / h
+        if ratio < 0.8 or ratio > 1.91:
+            # Keep the whole slide: place it on a blurred copy of itself at an allowed shape.
+            tw, th = (w, round(w / 1.91)) if ratio > 1.91 else (round(h * 0.8), h)
+            tw, th = max(tw, w), max(th, h)
+            canvas = img.resize((tw, th)).filter(ImageFilter.GaussianBlur(40))
+            canvas.paste(img, ((tw - w) // 2, (th - h) // 2))
+            img = canvas
+        if max(img.size) > 1440:
+            img.thumbnail((1440, 1440))
+        name = f"{post['id']}_{n}.jpg"
+        img.save(COVERS / name, "JPEG", quality=92)
+        ig_names.append(name)
+    if not originals:
+        raise StepError("slideshow had no usable images")
+    post.update(slides=originals, ig_slides=ig_names, cover=COVERS / ig_names[0])
+    return post
 
 
 def download_media(post):
     """Download best video that really has sound, plus the cover. Verify both."""
+    if post.get("kind") == "photos":
+        return download_slides(post)
     WORK.mkdir(parents=True, exist_ok=True)
     COVERS.mkdir(parents=True, exist_ok=True)
     post_id, tried, video, meta = post["id"], set(), None, None
@@ -452,7 +533,59 @@ def publish_facebook(post):
     return {"id": vid, "link": f"https://www.facebook.com/reel/{vid}", "note": "" if cover_ok else "cover not applied"}
 
 
+def _public_file_url(name):
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    ref = os.environ.get("GITHUB_REF_NAME", "main")
+    return f"https://raw.githubusercontent.com/{repo}/{ref}/covers/{name}"
+
+
+def publish_instagram_photos(post):
+    """Slideshow -> Instagram carousel (or a single image post if there is one slide)."""
+    ig = ENV["IG_USER_ID"]
+    links = [_public_file_url(n) for n in post["ig_slides"]]
+    for _ in range(12):  # the images were just pushed; wait until they are reachable
+        if requests.get(links[-1], timeout=30).status_code == 200:
+            break
+        time.sleep(10)
+    else:
+        raise StepError("slide images are not publicly reachable yet")
+    if len(links) == 1:
+        c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(),
+                                data={"image_url": links[0], "caption": post["caption"]}, timeout=60), "Instagram image").json()
+    else:
+        kids = []
+        for n, link in enumerate(links, 1):
+            k = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(),
+                                    data={"image_url": link, "is_carousel_item": "true"}, timeout=60), f"Instagram slide {n}").json()
+            kids.append(k["id"])
+        c = check(requests.post(f"{GRAPH}/{ig}/media", headers=meta_headers(), data={
+            "media_type": "CAROUSEL", "children": ",".join(kids), "caption": post["caption"]}, timeout=60), "Instagram carousel").json()
+    if not _ig_wait(c["id"], 30):
+        raise StepError("Instagram could not process the slideshow")
+    m = check(requests.post(f"{GRAPH}/{ig}/media_publish", headers=meta_headers(),
+                            data={"creation_id": c["id"]}, timeout=120), "Instagram publish").json()
+    link = requests.get(f"{GRAPH}/{m['id']}", params={"fields": "permalink"},
+                        headers=meta_headers(), timeout=30).json().get("permalink", "")
+    return {"id": m["id"], "link": link, "note": ""}
+
+
+def publish_facebook_photos(post):
+    """Slideshow -> one Facebook Page post with all the photos, in order."""
+    page, ids = ENV["META_PAGE_ID"], []
+    for n, path in enumerate(post["slides"], 1):
+        with open(path, "rb") as fh:
+            r = check(requests.post(f"{GRAPH}/{page}/photos", headers=meta_headers(), data={"published": "false"},
+                                    files={"source": (path.name, fh, "image/jpeg")}, timeout=180), f"Facebook slide {n}").json()
+        ids.append(r["id"])
+    data = {"message": post["caption"]}
+    for n, pid in enumerate(ids):
+        data[f"attached_media[{n}]"] = json.dumps({"media_fbid": pid})
+    r = check(requests.post(f"{GRAPH}/{page}/feed", headers=meta_headers(), data=data, timeout=120), "Facebook post").json()
+    return {"id": r["id"], "link": f"https://www.facebook.com/{r['id']}", "note": ""}
+
+
 PUBLISHERS = {"ig": publish_instagram, "fb": publish_facebook, "yt": publish_youtube}
+PHOTO_PUBLISHERS = {"ig": publish_instagram_photos, "fb": publish_facebook_photos}  # YouTube has no public API for image posts yet
 NEEDS = {"ig": ["META_PAGE_TOKEN", "IG_USER_ID"], "fb": ["META_PAGE_TOKEN", "META_PAGE_ID"],
          "yt": ["YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"]}
 
@@ -465,11 +598,15 @@ def process(post_id, post, state):
     download_media(post)
     save_state(state, f"claim {post_id}")  # pushed BEFORE publishing: no double posts, cover is public
     ok, problems = [], []
-    if not post["has_1080"]:
+    photos = post.get("kind") == "photos"
+    publishers = PHOTO_PUBLISHERS if photos else PUBLISHERS
+    if photos:
+        problems_note = f"only the first {MAX_SLIDES} slides were posted" if post.get("dropped") else ""
+    elif not post["has_1080"]:
         problems_note = "720p only (TikTok has no 1080p copy)"
     else:
         problems_note = ""
-    for key in (ONLY or ["ig", "fb", "yt"]):
+    for key in [k for k in (ONLY or ["ig", "fb", "yt"]) if k in publishers]:
         if key in entry["done"]:  # never post the same video to a platform twice
             ok.append(NAMES[key])
             continue
@@ -478,7 +615,7 @@ def process(post_id, post, state):
             problems.append(f"{NAMES[key]} is not connected yet")
             continue
         try:
-            res = PUBLISHERS[key](post)
+            res = publishers[key](post)
             entry["done"][key] = {"id": res["id"], "link": res["link"]}
             ok.append(NAMES[key])
             if res["note"]:
@@ -543,17 +680,30 @@ def check_connections():
         attempt(name, fn)
 
 
+def success_line(post, ok, note):
+    names = ", ".join(ok[:-1]) + (" and " if len(ok) > 1 else "") + ok[-1]
+    what = "TikTok slideshow" if post.get("kind") == "photos" else "TikTok post"
+    return f"{what} is up on {names}." + (f" Note: {note}." if note else "")
+
+
 def dry_run():
     ids = list_post_ids()
-    post = download_media(pull_post(ids[0]))
-    p = post["probe"]
+    post = download_media(pull_post(FORCE_POST_ID or ids[0]))
     log("\n===== DRY RUN: nothing was published =====")
-    log("Newest post:   ", post["url"])
+    log("Post:          ", post["url"])
     log("Posts found:   ", len(ids))
-    log("Video:         ", f"{p['width']}x{p['height']}, {p['seconds']}s, {p['codec']}, {round(p['bytes'] / 1e6, 2)} MB")
-    log("Has sound:     ", "yes" if p["audio"] else "NO")
-    log("Cover:         ", post["cover_size"])
-    log("YouTube title: ", yt_title(post["caption"]))
+    if post.get("kind") == "photos":
+        from PIL import Image
+        log("Type:          ", f"slideshow, {len(post['image_urls'])} slides" + (f" (first {MAX_SLIDES} used)" if post["dropped"] else ""))
+        for a, b in zip(post["slides"], post["ig_slides"]):
+            log("  slide:", "original", Image.open(a).size, "| Instagram copy", Image.open(COVERS / b).size)
+        log("Goes to:        Instagram (carousel) and Facebook (photo post). YouTube is skipped for slideshows.")
+    else:
+        p = post["probe"]
+        log("Video:         ", f"{p['width']}x{p['height']}, {p['seconds']}s, {p['codec']}, {round(p['bytes'] / 1e6, 2)} MB")
+        log("Has sound:     ", "yes" if p["audio"] else "NO")
+        log("Cover:         ", post["cover_size"])
+        log("YouTube title: ", yt_title(post["caption"]))
     log("Caption (exact, between the lines):\n-----\n" + post["caption"] + "\n-----")
     log("Connected:     ", ", ".join(f"{NAMES[k]}={'yes' if all(ENV[n] for n in NEEDS[k]) else 'no'}" for k in NEEDS),
         "| alerts=" + ("yes" if ENV["GMAIL_APP_PASSWORD"] and ENV["ALERT_QUIET"] else "no"))
@@ -596,7 +746,7 @@ def main():
             state["loud"] = {"time": int(time.time()), "line": line[:300]}
         else:
             state["loud"] = None  # the problem that alert was about is resolved
-            send_alert("quiet", "TikTok post is up on Instagram, Facebook and YouTube." + (f" Note: {note}." if note else ""))
+            send_alert("quiet", success_line(post, ok, note))
         save_state(state, f"manual run {FORCE_POST_ID}")
         return
 
@@ -632,8 +782,7 @@ def main():
             loud_lines.append(f'"{label}...": ' + "; ".join(problems) + "." + up)
         else:
             good += 1
-            if note:
-                notes.append(note)
+            notes.append(success_line(post, ok, note))
 
     if loud_lines:
         line = " | ".join(loud_lines)
@@ -642,8 +791,7 @@ def main():
         send_alert("loud", line)
         state["loud"] = {"time": int(time.time()), "line": line[:300]}
     elif good:
-        what = "TikTok post is" if good == 1 else f"{good} TikTok posts are"
-        send_alert("quiet", f"{what} up on Instagram, Facebook and YouTube." + (f" Note: {notes[0]}." if notes else ""))
+        send_alert("quiet", notes[0] if good == 1 else f"{good} TikTok posts went up: " + " ".join(notes))
     save_state(state, "run complete")
 
 
