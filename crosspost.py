@@ -86,19 +86,27 @@ def save_state(state, message):
     STATE_FILE.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
     if DRY_RUN or not os.environ.get("GITHUB_ACTIONS"):
         return
-    run = lambda *a: subprocess.run(["git", "-C", str(ROOT), *a], check=True, capture_output=True, text=True)
+    ident = ["-c", "user.name=crosspost-bot", "-c", "user.email=crosspost-bot@users.noreply.github.com"]
+    run = lambda *a: subprocess.run(["git", "-C", str(ROOT), *ident, *a], check=True, capture_output=True, text=True)
     run("add", "state.json")
     if (ROOT / "covers").is_dir() and any((ROOT / "covers").iterdir()):
         run("add", "covers")
     if not subprocess.run(["git", "-C", str(ROOT), "diff", "--cached", "--quiet"]).returncode:
         return
-    run("-c", "user.name=crosspost-bot", "-c", "user.email=crosspost-bot@users.noreply.github.com",
-        "commit", "-m", message)
-    for attempt in range(3):
-        if subprocess.run(["git", "-C", str(ROOT), "push"], capture_output=True).returncode == 0:
+    run("commit", "-m", message)
+    last = ""
+    for attempt in range(4):
+        r = subprocess.run(["git", "-C", str(ROOT), "push"], capture_output=True, text=True)
+        if r.returncode == 0:
             return
-        subprocess.run(["git", "-C", str(ROOT), "pull", "--rebase"], capture_output=True)
+        last = r.stderr.strip()[-200:]
+        # someone else pushed in the meantime: replay our commit on top of theirs, then try again
+        r2 = subprocess.run(["git", "-C", str(ROOT), *ident, "pull", "--rebase"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            last = r2.stderr.strip()[-200:]
+            subprocess.run(["git", "-C", str(ROOT), "rebase", "--abort"], capture_output=True)
         time.sleep(3)
+    log("push problem:", last)
     raise StepError("could not save progress to the repo")
 
 
