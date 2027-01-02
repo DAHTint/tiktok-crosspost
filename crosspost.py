@@ -663,7 +663,15 @@ def check_connections():
     def facebook():
         if not all(ENV[n] for n in NEEDS["fb"]):
             raise StepError("not set up yet")
-        r = check(requests.get(f"{GRAPH}/{ENV['META_PAGE_ID']}", params={"fields": "name"}, headers=meta_headers(), timeout=30), "page lookup")
+        r = requests.get(f"{GRAPH}/{ENV['META_PAGE_ID']}", params={"fields": "name"}, headers=meta_headers(), timeout=30)
+        if r.status_code >= 400:
+            # Say exactly why Meta refuses the key (expired, permissions removed, app removed...).
+            d = requests.get(f"{GRAPH}/debug_token", params={"input_token": ENV["META_PAGE_TOKEN"]}, headers=meta_headers(), timeout=30).json()
+            d = d.get("data") or d
+            keep = {k: d.get(k) for k in ("is_valid", "type", "error", "scopes", "granular_scopes", "expires_at",
+                                          "data_access_expires_at", "message", "code", "error_subcode") if k in d}
+            e = (r.json().get("error") or {}) if r.headers.get("content-type", "").startswith("application/json") else {}
+            raise StepError(scrub(f"page lookup refused: code {e.get('code')} subcode {e.get('error_subcode')} | key details: {json.dumps(keep)[:900]}"))
         d = requests.get(f"{GRAPH}/debug_token", params={"input_token": ENV["META_PAGE_TOKEN"]}, headers=meta_headers(), timeout=30).json().get("data", {})
         exp = d.get("expires_at")
         life = "never expires" if exp == 0 else ("EXPIRES " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp)) if exp else "expiry unknown")
