@@ -1,10 +1,7 @@
 {
  "baseline_done": true,
  "baseline_time": 1798756534,
- "loud": {
-  "line": "\"Two years ago, I sold my tint shop to bu...\": Instagram failed (Instagram slide 1: HTTP 400 {\"error\":{\"message\":\"Any of the pages_read_engagement, pages_manage_metadata,\\n        pages); Facebook failed (Facebook slide 1: HTTP 400 {\"error\":{\"message\":\"Any of the pages_read_engagement, pages_manage_",
-  "time": 1798849728
- },
+ "loud": null,
  "posts": {
   "7720012534132116766": {
    "status": "existing_before_setup"
